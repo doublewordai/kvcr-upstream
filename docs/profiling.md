@@ -27,6 +27,8 @@ Without the optional dependencies, tracing is a no-op. An explicit request for t
 
 Tracing is independent of KVCR telemetry and is not gated on profiler attachment. Consequently, low/medium payload construction also costs work outside a profiler. Use `off` as the baseline when measuring overhead. Annotation failures are kept out of KVCR's result and resource-ownership paths.
 
+To aggregate the same annotations into metrics instead of NVTX, see [Export as OTLP metrics](#export-as-otlp-metrics).
+
 ## Capture an application run
 
 Launch the application that already uses KVCR under Nsight Systems, replacing `python app.py` below with its normal command:
@@ -66,6 +68,86 @@ FROM NVTX_EVENTS AS e JOIN StringIds AS s ON s.id = e.textId
 WHERE s.value LIKE 'source.pin.%'
 ORDER BY e.start;
 ```
+
+## Export as OTLP metrics
+
+With `KVCR_TRACER_EXPORTER=otlp`, KVCR aggregates the annotations in process and pushes them as OpenTelemetry metrics in place of NVTX; no profiler and no `nvtx` package are involved. Install the exporter with the `otlp` extra:
+
+```bash
+uv sync --extra otlp
+```
+
+It adds `opentelemetry-sdk`, the OTLP gRPC exporter and NumPy. [Trace export over OTLP](otlp-trace-export.md) explains the aggregation and its measured overhead.
+
+| `KVCR_NVTX_LEVEL` | `KVCR_TRACER_EXPORTER` | What KVCR sends |
+| --- | --- | --- |
+| `off` | any | Nothing. |
+| `low` or `medium` | unset, or anything but `otlp` | NVTX annotations, seen only by a profiler such as Nsight Systems. |
+| `low` or `medium` | `otlp` | `kvcr.trace.*` metrics, pushed every export interval. No NVTX. |
+
+The level selects the same events for NVTX and the OTLP exporter. Dynamo's own OTLP export is separate: with `OTEL_METRICS_EXPORTER=otlp` it carries `dynamo_*` and `vllm:*`, including the `vllm:kvcr_*` telemetry, whatever the KVCR settings.
+
+### Metrics
+
+| Metric | Type | Attributes |
+| --- | --- | --- |
+| `kvcr.trace.events` (`{event}`) | Monotonic sum | `event`, `status`, `reason` |
+| `kvcr.trace.blocks` (`{block}`) | Monotonic sum | `event`, `field` |
+| `kvcr.trace.bytes` (`By`) | Monotonic sum | `event`, `field` |
+| `kvcr.trace.span.duration` (`s`) | Histogram | `span` |
+
+`kvcr.trace.events` counts marks by name, status and reason, using the names in the [event reference](nvtx-events.md); context marks (`*.context`) are not counted. `kvcr.trace.blocks` and `kvcr.trace.bytes` add up a mark's `*_blocks` and `*_bytes` fields, with the field name minus that suffix as `field`: `completed_blocks` adds to `kvcr.trace.blocks` with `field=completed`. Values of 0 and unknown (`-1`) values are skipped. `kvcr.trace.span.duration` records each range, push/pop or start/end, by name; outcomes are in `kvcr.trace.events`. The histogram has 23 bounds from 1 µs to 30 s in a 1, 2.5, 5 pattern, so short scopes such as `nixl.write.submit` do not all land in the first bucket.
+
+### What the metrics keep
+
+The metrics are totals per export interval. Nothing identifies a single call, request, peer or operation; the only identity is the process, as the resource's `service.instance.id`. The level and the tracer's own filters, such as once-only marks, apply before NVTX or the exporter, so both get the same calls apart from context marks. For each call:
+
+| Tracer call | Kept | Ignored |
+| --- | --- | --- |
+| Mark | 1 on `kvcr.trace.events` by event, `status` and `reason`; each `*_blocks` and `*_bytes` value above 0 on `kvcr.trace.blocks` and `kvcr.trace.bytes` | The trace ID, other fields such as `op_handle`, `source_op_id` and `transfer_id`, and the time of the mark |
+| Context mark (`request.context`, `source.pin.context`) | Nothing; the tracer does not pass it to the exporter | All of it: request, peer, operation and pin identities, tier, memory kind, the request text, and the `requested_*` and `selected_*` counts |
+| Range: push/pop or start/end | Its duration on `kvcr.trace.span.duration` by name | The trace ID, fields such as `transfer_id`, start and end times, and the thread |
+| NVTX category (`framework_pin`, `remote_deliver`) | Nothing | The category |
+
+For what happened to one request, record with NVTX and Nsight Systems instead.
+
+### Configuration
+
+KVCR uses only the standard `OTEL_*` variables, the same ones Dynamo reads, so a deployment configures OTLP once. Like Dynamo, KVCR always exports OTLP over gRPC; `OTEL_METRICS_EXPORTER` and the protocol variables do not apply. Nor do `OTEL_EXPORTER_OTLP_TIMEOUT` and `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT`, which the Python SDK reads in seconds rather than milliseconds; KVCR sets the exporter's deadline from `OTEL_METRIC_EXPORT_TIMEOUT`. KVCR reads these itself:
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `OTEL_METRIC_EXPORT_INTERVAL` | 60000 ms | Time between exports. |
+| `OTEL_METRIC_EXPORT_TIMEOUT` | 30000 ms | Deadline for one export, retries included, also at shutdown. |
+
+An interval or timeout that is not a positive integer leaves tracing off with a warning.
+
+The OpenTelemetry SDK reads the rest when it builds the exporter and the resource: endpoint, headers, compression, TLS, `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`. Static tags, such as a run ID, go in `OTEL_RESOURCE_ATTRIBUTES`; there are no KVCR-specific tag variables. In a Dynamo worker these variables are shared with Dynamo's export, so the interval and the tags apply to both.
+
+`service.name` is `kvcr` unless set. KVCR adds a random `service.instance.id` per process, so several engine processes that share one environment stay apart, and a restarted engine is a new stream.
+
+**Temporality.** KVCR always exports cumulative totals, as Dynamo's export does: each export carries every series since the process started, also in an idle interval. `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` does not apply. These metrics are not critical, so KVCR does not buffer failed exports. The SDK exporter retries transient errors, such as an unreachable endpoint, until the deadline; after that, the next export carries the totals again. KVCR logs its first failure as a warning and later ones at debug level; the SDK exporter logs each retry and failure itself.
+
+**Shutdown.** A daemon thread, `kvcr-otlp`, exports every interval, and nothing exports at exit: what a process recorded after its last export, at most one interval, is lost, and the exit never waits for the endpoint. With a 1-second interval, the loss is about the shutdown itself, such as the `*.shutdown_unresolved` marks; with the 60-second default, it can be the last minute of a run, and a process that lives less than one interval exports nothing. A child process forked after the tracer exists does not export; Dynamo and vLLM do not do that.
+
+### Benchmark recipe
+
+```bash
+KVCR_NVTX_LEVEL=low KVCR_TRACER_EXPORTER=otlp \
+OTEL_METRICS_EXPORTER=otlp \
+OTEL_EXPORTER_OTLP_ENDPOINT=http://<collector>:4317 \
+OTEL_SERVICE_NAME=kvcr-worker \
+OTEL_METRIC_EXPORT_INTERVAL=1000 OTEL_METRIC_EXPORT_TIMEOUT=3000 \
+OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=dev,benchmark.run=<run-id>,kvcr.mode=inproc" \
+python3 -m dynamo.vllm ...
+```
+
+- `OTEL_METRICS_EXPORTER=otlp` turns on Dynamo's export as well; KVCR exports without it.
+- The 1-second interval also applies to Dynamo's export in the worker. Dynamo then collects vLLM's metrics every second, and the backend stores about 60 times more points than at the default interval.
+- `benchmark.run` separates runs in the backend; keep tag values static and few, since each combination is a separate set of series.
+- Use `low`: `medium` adds byte and request-label diagnostics and more events.
+- With the KVCR Guard, set the same variables on the Guard's (`kvcr-service`) container too, with its own `OTEL_SERVICE_NAME` (for example `kvcr-guard`) and `kvcr.mode=guard`. The worker maps the Guard's pool and serves peers itself, so the Guard's stream stays empty until the Guard is promoted and serves them in its place. The Guard has no Dynamo export of its own.
+- Repeat the run with `KVCR_NVTX_LEVEL=off` and report the difference next to the results.
 
 ## Interpretation
 
