@@ -179,10 +179,15 @@ class KVCR:
         hints: object | None = None,
         *,
         expected_layout: list[str] | None = None,
+        ttl_ms: int | None = None,
     ) -> OpHandle:
         """Asynchronously copy blocks into KVCR-managed storage."""
         return self._core.deposit(
-            blocks, no_evict, hints, expected_layout=expected_layout
+            blocks,
+            no_evict,
+            hints,
+            expected_layout=expected_layout,
+            ttl_ms=ttl_ms,
         )
 
     def fetch(

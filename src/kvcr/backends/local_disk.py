@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """File-backed G3 residency and NIXL transfers."""
 
+import errno
 import fcntl
 import logging
+import mmap
 import os
 from collections import deque
 from collections.abc import Callable, Collection, Mapping
@@ -41,6 +43,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_SCRUB_CHUNK_BYTES = 1 << 20  # 1 MiB bounded zero buffer for G3 slot scrubbing.
+
 
 def _normalize_g3_backend_options(config: G3Options) -> dict[str, str]:
     options = dict(config.backend_options)
@@ -56,6 +60,7 @@ class _G3Residency:
     layout: tuple[str, ...]
     slots: tuple[int, ...]
     claim_count: int = 0
+    published: bool = True
 
 
 _RecoveryPreflight = Callable[[BlockKey, "_BlockRecord", _G3Residency], bool]
@@ -204,11 +209,14 @@ class _G3:
         self._kvcr = kvcr
         self._config = config
         self._paths = paths
+        self._page_size = page_size
         self._slot_size = slot_size
         # Round down to complete slots within the per-file budget.
         self._bytes_per_file = slots_per_file * slot_size
         self._owner_fds: list[int] = []
         self._direct_fds: list[int] = []
+        self._scrub_buffer: mmap.mmap | None = None
+        self._quarantined_slots: set[int] = set()
         self._free_slots = deque(range(slots_per_file * len(paths)))
         self._evictable = _EvictionQueue()
         self._evictable_slots = 0
@@ -367,6 +375,7 @@ class _G3:
         record = self._kvcr._block_record_map.get(key)
         return (
             record is not None
+            and not record.pending_invalidation
             and record.g3 is not None
             and (layout is None or record.g3.layout == layout)
         )
@@ -395,7 +404,7 @@ class _G3:
             return decision, False
         key = meta.block_key
         record = self._kvcr._block_record_map.get(key)
-        if record is None or record.local_dram is None:
+        if record is None or record.local_dram is None or record.pending_invalidation:
             return (PlacementAction.KEEP, None), False
         if record.g3 is not None:
             return (PlacementAction.DROP, None), False
@@ -723,7 +732,9 @@ class _G3:
                 residency = record.g3 if record is not None else None
                 if record is None or residency is None or residency.claim_count:
                     raise RuntimeError(f"invalid G3 eviction candidate {key!r}")
-                if any(op_id[0] == "fetch" for op_id in record.in_flight_ops or ()):
+                if record.pending_invalidation or any(
+                    op_id[0] == "fetch" for op_id in record.in_flight_ops or ()
+                ):
                     continue
                 decision = self._kvcr._policy.decide_eviction(
                     self._kvcr._block_meta(key, record, self._size_bytes(residency)),
@@ -749,6 +760,17 @@ class _G3:
         if record.g3 is not None:
             raise RuntimeError("G3 destination became resident before commit")
         record.g3 = reservation.residency
+        if record.pending_invalidation:
+            if self._kvcr._invalidation_handler.targets_g3(reservation.key):
+                reservation.residency.published = False
+                self._kvcr._invalidation_handler.notify(reservation.key)
+                return
+            self._residency_observer(reservation.key, record)
+            self._kvcr._publish_inventory(
+                (reservation.key,), CacheTier.G3, removed=False
+            )
+            self._kvcr._invalidation_handler.notify(reservation.key)
+            return
         self._residency_observer(reservation.key, record)
         self._make_evictable(reservation.key)
         self._kvcr._publish_inventory((reservation.key,), CacheTier.G3, removed=False)
@@ -757,7 +779,122 @@ class _G3:
         for reservation in reservations:
             if reservation.key in self._pending_keys:
                 self._pending_keys.remove(reservation.key)
+                record = self._kvcr._block_record_map.get(reservation.key)
+                if record is not None and record.pending_invalidation:
+                    try:
+                        self._scrub_slots(reservation.residency.slots)
+                    except OSError:
+                        self._quarantined_slots.update(reservation.residency.slots)
+                        logger.error(
+                            "Failed to scrub G3 slots %r for key %r during rollback; "
+                            "quarantining slots",
+                            reservation.residency.slots,
+                            reservation.key,
+                            exc_info=True,
+                        )
+                        continue
                 self._free_slots.extend(reservation.residency.slots)
+
+    def drop(self, key: BlockKey, *, scrub: bool = True) -> None:
+        """Scrub and drop a G3 residency after all readers and operations drain."""
+        record, residency = self._detach_for_drop(key, scrub=scrub)
+        self._finish_drop(key, record, residency)
+
+    def _detach_for_drop(
+        self, key: BlockKey, *, scrub: bool = True
+    ) -> tuple["_BlockRecord", _G3Residency]:
+        record = self._kvcr._block_record_map.get(key)
+        residency = record.g3 if record is not None else None
+        if (
+            record is None
+            or residency is None
+            or residency.claim_count
+            or record.in_flight_ops
+        ):
+            raise RuntimeError(f"G3 entry is not ready to drop {key!r}")
+        self._remove_evictable(key)
+        if self._kvcr._key_history_enabled:
+            self._kvcr._log_key_history("remove", (key,), CacheTier.G3, "invalidate")
+        record.g3 = None
+        self._residency_observer(key, record)
+        if scrub:
+            try:
+                self._scrub_slots(residency.slots)
+            except OSError:
+                self._quarantined_slots.update(residency.slots)
+                logger.error(
+                    "Failed to scrub G3 slots %r for key %r; quarantining slots",
+                    residency.slots,
+                    key,
+                    exc_info=True,
+                )
+                return record, residency
+        self._free_slots.extend(residency.slots)
+        return record, residency
+
+    def _finish_drop(
+        self, key: BlockKey, record: "_BlockRecord", residency: _G3Residency
+    ) -> None:
+        self._kvcr._on_remove(
+            self._kvcr._block_meta(key, record, self._size_bytes(residency))
+        )
+        current = self._kvcr._block_record_map.get(key)
+        if residency.published and (current is None or current.g3 is None):
+            self._kvcr._publish_inventory((key,), CacheTier.G3, removed=True)
+        self._kvcr._prune_block_record(key)
+
+    def _get_scrub_buffer(self) -> mmap.mmap:
+        max_chunk = max(
+            self._page_size,
+            (_SCRUB_CHUNK_BYTES // self._page_size) * self._page_size,
+        )
+        chunk_size = min(self._slot_size, max_chunk)
+        buf = self._scrub_buffer
+        if buf is None or len(buf) != chunk_size:
+            if buf is not None:
+                buf.close()
+            buf = mmap.mmap(-1, chunk_size)
+            self._scrub_buffer = buf
+        return buf
+
+    def _scrub_slots(self, slots: Collection[int]) -> None:
+        if not slots or not self._owner_fds:
+            return
+        buf = self._get_scrub_buffer()
+        chunk_size = len(buf)
+        file_count = len(self._owner_fds)
+        use_direct = len(self._direct_fds) == file_count
+        fdatasync_fds: set[int] = set()
+        with memoryview(buf) as zeros:
+            for slot in slots:
+                file_index = slot % file_count
+                base_offset = (slot // file_count) * self._slot_size
+                written = 0
+                while written < self._slot_size:
+                    remaining = self._slot_size - written
+                    length = min(chunk_size, remaining)
+                    offset = base_offset + written
+                    with zeros[:length] as view:
+                        if use_direct:
+                            try:
+                                n = os.pwrite(
+                                    self._direct_fds[file_index], view, offset
+                                )
+                            except OSError as error:
+                                if error.errno != errno.EINVAL:
+                                    raise
+                                owner_fd = self._owner_fds[file_index]
+                                n = os.pwrite(owner_fd, view, offset)
+                                fdatasync_fds.add(owner_fd)
+                        else:
+                            owner_fd = self._owner_fds[file_index]
+                            n = os.pwrite(owner_fd, view, offset)
+                            fdatasync_fds.add(owner_fd)
+                    if n <= 0:
+                        raise OSError("short pwrite while scrubbing G3 slot")
+                    written += n
+        for owner_fd in fdatasync_fds:
+            os.fdatasync(owner_fd)
 
     def _claim(
         self, keys: tuple[BlockKey, ...]
@@ -767,7 +904,7 @@ class _G3:
         for key in keys:
             record = self._kvcr._block_record_map.get(key)
             residency = record.g3 if record is not None else None
-            if residency is None:
+            if residency is None or record.pending_invalidation:
                 rejected.append(key)
                 continue
             self._remove_evictable(key)
@@ -784,12 +921,20 @@ class _G3:
                 raise RuntimeError(f"invalid G3 claim count for {claim.key!r}")
             claim.residency.claim_count -= 1
             if claim.residency.claim_count == 0:
-                self._make_evictable(claim.key)
+                if record.pending_invalidation:
+                    self._kvcr._invalidation_handler.notify(claim.key)
+                else:
+                    self._make_evictable(claim.key)
 
     def _make_evictable(self, key: BlockKey) -> None:
         record = self._kvcr._block_record_map.get(key)
         residency = record.g3 if record is not None else None
-        if record is None or residency is None or residency.claim_count:
+        if (
+            record is None
+            or residency is None
+            or residency.claim_count
+            or record.pending_invalidation
+        ):
             return
         score = self._kvcr._policy.eviction_score(
             self._kvcr._block_meta(key, record, self._size_bytes(residency)),
@@ -851,7 +996,13 @@ class _G3:
             self._direct_fds.append(direct)
 
     def _close_files(self) -> None:
-        errors: list[OSError] = []
+        errors: list[Exception] = []
+        if self._scrub_buffer is not None:
+            try:
+                self._scrub_buffer.close()
+            except (BufferError, OSError) as error:
+                errors.append(error)
+            self._scrub_buffer = None
         for fd in (*self._direct_fds, *self._owner_fds):
             try:
                 os.close(fd)

@@ -518,6 +518,8 @@ class _LocalDramPools:
             if retention:
                 residency.retention_claims -= 1
             self._release_claim(key, residency)
+            if retention and residency.retention_claims == 0:
+                self._kvcr._on_retention_released(key)
             results.append((handle, True))
         self._update_capacity_pressure()
         return results
@@ -804,7 +806,7 @@ class _LocalDramPools:
                 ):
                     raise RuntimeError(f"invalid evictable local DRAM entry {key!r}")
                 with state.lock:
-                    if residency.source_readers:
+                    if residency.source_readers or record.pending_invalidation:
                         continue
                 size_bytes = self._size_bytes(residency)
                 decision, eviction_pending = self._kvcr._decide_eviction(

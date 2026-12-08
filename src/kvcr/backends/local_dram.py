@@ -108,6 +108,7 @@ class _PendingResidencyOp(_Op):
     fill_sources: Mapping[BlockKey, CacheTier] = field(default_factory=dict)
     claimed_keys: set[BlockKey] = field(default_factory=set)
     named_source: "_NamedSource | None" = None
+    ttl_s: float | None = None
 
 
 @dataclass
@@ -282,6 +283,7 @@ class _LocalDram:
         no_evict: bool,
         hints: object | None,
         key_layout: tuple[str, ...] | None,
+        ttl_s: float | None = None,
     ) -> None:
         keys = frozenset(blocks)
         if not keys:
@@ -297,6 +299,7 @@ class _LocalDram:
             sources=blocks,
             hints=hints,
             key_layout=key_layout,
+            ttl_s=ttl_s,
         )
         self._pending_residency_ops[op.op_id] = op
         self._admit(op)
@@ -441,6 +444,10 @@ class _LocalDram:
                         if op.claim_on_ready
                         else _SUCCESS_RESULT
                     )
+                    if op.ttl_s is not None:
+                        now = self._kvcr._clock()
+                        record.last_access = now
+                        self._kvcr._set_block_ttl(key, record, op.ttl_s, now=now)
                     continue
                 # Pending pieces imply writer counts (see _LocalDramResidency.settle).
                 writers = cast(list[int], residency.writers)
@@ -874,6 +881,8 @@ class _LocalDram:
                         if key_success
                         else failure
                     )
+                if key_success and writer.ttl_s is not None:
+                    self._kvcr._set_block_ttl(key, record, writer.ttl_s, now=now)
                 affected_residency_ops[writer.op_id] = writer
             else:
                 for op_id in record.active_op_ids:

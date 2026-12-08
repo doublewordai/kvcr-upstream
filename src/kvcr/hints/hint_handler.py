@@ -175,10 +175,8 @@ class _IndependentHintHandler(_HintHandler):
                 )
             )
             return
-        groups, failures = core.resolve_hashes(hint.block_hashes)
-        status = HintStatus.ACCEPTED if groups else HintStatus.FAILED
         if isinstance(hint, _KVInvalidateHint):
-            by_hash = {h: k for group in groups.values() for k, h in group.items()}
+            by_hash, failures = core.resolve_invalidation_hashes(hint.block_hashes)
             for fetch in self._pending_operations.values():
                 handed_off = fetch.hint.handed_off
                 if handed_off is None:
@@ -193,30 +191,35 @@ class _IndependentHintHandler(_HintHandler):
                         failures[h] = "protected"
                         by_hash.pop(h, None)
             with core._state_lock:
-                queued = set(core._invalidation_handler.submit(by_hash.values()))
+                queued = set(
+                    core._invalidation_handler.submit(by_hash.values(), include_g3=True)
+                )
                 core._drain_invalidation()
             for h, key in by_hash.items():
                 if key not in queued:
                     failures[h] = "protected"
             status = HintStatus.COMPLETED if queued else HintStatus.FAILED
-        elif groups:
-            core._progress.submit(
-                _KeysToFetch(
-                    action_id=hint.action_id,
-                    message_id=message_id,
-                    move=hint.ACTION_TYPE == "kv.move",
-                    groups=tuple(
-                        _FetchGroup(
-                            keys=tuple(hashes_by_key),
-                            block_hashes=tuple(hashes_by_key.values()),
-                            key_layout=layout,
-                            sizes=sizes,
-                        )
-                        for (layout, sizes), hashes_by_key in groups.items()
-                    ),
-                    source_control_endpoint=hint.destination_endpoint,
+        else:
+            groups, failures = core.resolve_hashes(hint.block_hashes)
+            status = HintStatus.ACCEPTED if groups else HintStatus.FAILED
+            if groups:
+                core._progress.submit(
+                    _KeysToFetch(
+                        action_id=hint.action_id,
+                        message_id=message_id,
+                        move=hint.ACTION_TYPE == "kv.move",
+                        groups=tuple(
+                            _FetchGroup(
+                                keys=tuple(hashes_by_key),
+                                block_hashes=tuple(hashes_by_key.values()),
+                                key_layout=layout,
+                                sizes=sizes,
+                            )
+                            for (layout, sizes), hashes_by_key in groups.items()
+                        ),
+                        source_control_endpoint=hint.destination_endpoint,
+                    )
                 )
-            )
         core._hints_dispatcher.report(
             HintResult(
                 action_id=hint.action_id,

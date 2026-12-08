@@ -376,12 +376,24 @@ class _Guard:
         owner: _KVCRPoolOwner | None = None,
         refusing: Callable[[], bool] = lambda: False,
         heartbeat_timeout_seconds: float | None = None,
+        idle_ttl_ms: int | None = None,
+        ttl_sweep_interval_ms: int = 5000,
         startup_timeout_seconds: int | None = None,
     ) -> None:
         if heartbeat_timeout_seconds is not None and not (
             _MIN_HEARTBEAT_TIMEOUT_SECONDS <= heartbeat_timeout_seconds < float("inf")
         ):
             raise ValueError("KVCR Guard heartbeat timeout must be at least 1 s")
+        if idle_ttl_ms is not None and (
+            type(idle_ttl_ms) is not int or idle_ttl_ms <= 0
+        ):
+            raise ValueError(
+                "KVCR Guard idle_ttl_ms must be a positive integer or None"
+            )
+        if type(ttl_sweep_interval_ms) is not int or ttl_sweep_interval_ms <= 0:
+            raise ValueError(
+                "KVCR Guard ttl_sweep_interval_ms must be a positive integer"
+            )
         self._spec = spec
         self._guard_index = guard_index
         # Owned here, not by the registry: one thread owns one pool group, so a
@@ -418,6 +430,8 @@ class _Guard:
         self._failure_callback = failure_callback or (lambda guard, error: None)
         self._last_heartbeat: float | None = None
         self._heartbeat_timeout = heartbeat_timeout_seconds
+        self._idle_ttl_ms = idle_ttl_ms
+        self._ttl_sweep_interval_ms = ttl_sweep_interval_ms
         self._startup_timeout = startup_timeout_seconds
         # Identity of the lease whose fencing failure has been logged: the actor
         # retries every millisecond, and one warning per lease is enough.
@@ -1068,6 +1082,8 @@ class _Guard:
             KVCRConfig(
                 nixl_agent_name=f"KVCR-Guard-{uuid.uuid4()}",
                 pool_layouts=self._configured.pool_layouts,
+                idle_ttl_ms=self._idle_ttl_ms,
+                ttl_sweep_interval_ms=self._ttl_sweep_interval_ms,
                 nixl_listen_port=0,
                 startup_timeout_seconds=self._startup_timeout,
             ),

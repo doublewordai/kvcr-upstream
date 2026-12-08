@@ -147,6 +147,7 @@ class _BlockRecord(msgspec.Struct, gc=False):
     # Close G2 to new reads; retain the record until existing users drain.
     pending_invalidation: bool = False
     block_hash: int | bytes | None = None
+    ttl_s: float | None = None
 
     def add_in_flight_op(self, op_id: _OpId) -> None:
         if self.in_flight_ops is None:
@@ -204,6 +205,14 @@ class _KVCRCore:
             raise ValueError(
                 "abandon_timeout_ms must be at least twice operation_timeout_ms"
             )
+        idle_ttl_ms = self.config.idle_ttl_ms
+        if idle_ttl_ms is not None and (
+            type(idle_ttl_ms) is not int or idle_ttl_ms <= 0
+        ):
+            raise ValueError("idle_ttl_ms must be a positive integer or None")
+        ttl_sweep_interval_ms = self.config.ttl_sweep_interval_ms
+        if type(ttl_sweep_interval_ms) is not int or ttl_sweep_interval_ms <= 0:
+            raise ValueError("ttl_sweep_interval_ms must be a positive integer")
         if not 0 <= self.config.capacity_low_watermark_percent <= 100:
             raise ValueError("capacity_low_watermark_percent must be between 0 and 100")
 
@@ -256,6 +265,13 @@ class _KVCRCore:
         self._state_lock = threading.RLock()
         self._block_record_map: dict[BlockKey, _BlockRecord] = {}
         self._block_hash_map: dict[int | bytes, BlockKey | set[BlockKey]] = {}
+        self._idle_ttl_s: float | None = (
+            idle_ttl_ms / 1000 if idle_ttl_ms is not None else None
+        )
+        self._ttl_sweep_interval_s: float = ttl_sweep_interval_ms / 1000
+        self._ttl_keys: dict[BlockKey, float] = {}
+        self._last_ttl_sweep_at: float | None = None
+        self._next_ttl_sweep_at: float | None = None
         self._retained_g3_keys: Collection[BlockKey] = ()
         # Preserve remote selections until a successful fetch or discard_hint().
         self._remote_delivery_keys: dict[str, set[BlockKey]] = {}
@@ -495,6 +511,53 @@ class _KVCRCore:
             groups[layout, sizes] = keys
         return groups, failures
 
+    def resolve_invalidation_hashes(
+        self, hashes: Collection[int]
+    ) -> tuple[dict[int, BlockKey], dict[int, str]]:
+        """Find invalidatable LOCAL_G2 or G3 residencies on the owner thread."""
+        source_index = (
+            self._local_dram._pools._source_state.index
+            if self._local_dram is not None
+            else {}
+        )
+        g3 = self._g3
+        resolved: dict[int, BlockKey] = {}
+        failures: dict[int, str] = {}
+        for block_hash in hashes:
+            key = self._block_hash_map.get(block_hash)
+            if key is None:
+                failures[block_hash] = "not_found"
+                continue
+            if isinstance(key, set):
+                matches, reason = key, "ambiguous_hash"
+            elif source_index.get(key) is not None:
+                resolved[block_hash] = key
+                continue
+            else:
+                record = self._block_record_map.get(key)
+                has_g3 = (
+                    g3 is not None
+                    and record is not None
+                    and (record.g3 is not None or key in g3._pending_keys)
+                )
+                if record is not None and (
+                    (not record.pending_invalidation and has_g3)
+                    or (
+                        record.pending_invalidation
+                        and not self._invalidation_handler.targets_g3(key)
+                        and (record.local_dram is not None or has_g3)
+                    )
+                ):
+                    resolved[block_hash] = key
+                    continue
+                matches, reason = (key,), "source_not_transferable"
+            if self._retained_g3_keys and all(
+                self._block_record_map[k].local_dram is None for k in matches
+            ):
+                reason = "not_found"
+            failures[block_hash] = reason
+        return resolved, failures
+
     def _has_complete_local(self, key: BlockKey) -> bool:
         record = self._block_record_map.get(key)
         residency = record.local_dram if record is not None else None
@@ -718,7 +781,11 @@ class _KVCRCore:
         hints: object | None = None,
         *,
         expected_layout: list[str] | None = None,
+        ttl_ms: int | None = None,
     ) -> OpHandle:
+        if ttl_ms is not None and (type(ttl_ms) is not int or ttl_ms <= 0):
+            raise ValueError("ttl_ms must be a positive integer or None")
+        ttl_s = ttl_ms / 1000 if ttl_ms is not None else None
         declaration = self._validate_expected_layout(expected_layout)
         op_handle = self._next_op_handle
         self._next_op_handle += 1
@@ -772,6 +839,7 @@ class _KVCRCore:
                     no_evict=no_evict,
                     hints=hints,
                     key_layout=declaration,
+                    ttl_s=ttl_s,
                 )
         return op_handle
 
@@ -895,6 +963,17 @@ class _KVCRCore:
                 if self._local_dram is not None:
                     progress_items = self._local_dram.poll_main(progress_items)
                 self._remote_fw_dram.poll_main(progress_items)
+                if self._idle_ttl_s is not None or self._ttl_keys:
+                    now = self._clock()
+                    if (
+                        self._next_ttl_sweep_at is None
+                        or now >= self._next_ttl_sweep_at
+                        or (
+                            self._last_ttl_sweep_at is not None
+                            and now < self._last_ttl_sweep_at
+                        )
+                    ):
+                        self._sweep_idle_ttl(now)
                 self._drain_invalidation()
         self._independent_hint_handler.poll()
         completed = self._completion_queue
@@ -913,6 +992,136 @@ class _KVCRCore:
         # lets its source copy drop (and free capacity) without waiting for a poll.
         if self._invalidation_handler._dirty:
             self._invalidation_handler.drain()
+
+    def _pull_next_ttl_sweep(self, target: float, *, now: float) -> None:
+        if self._next_ttl_sweep_at is None or target < self._next_ttl_sweep_at:
+            self._next_ttl_sweep_at = target
+        if self._last_ttl_sweep_at is None:
+            self._last_ttl_sweep_at = now
+
+    def _set_block_ttl(
+        self,
+        key: BlockKey,
+        record: _BlockRecord,
+        ttl_s: float,
+        *,
+        now: float | None = None,
+    ) -> None:
+        record.ttl_s = ttl_s
+        self._ttl_keys[key] = ttl_s
+        current = self._clock() if now is None else now
+        local = record.local_dram
+        eligible = not record.pending_invalidation and (
+            local is None
+            or (
+                not local.retention_claims
+                and local.state is _LocalDramState.READY
+                and not local.pending_labels
+            )
+        )
+        if eligible:
+            base_interval = (
+                min(self._ttl_sweep_interval_s, self._idle_ttl_s)
+                if self._idle_ttl_s is not None
+                else self._ttl_sweep_interval_s
+            )
+            target = min(current + base_interval, current + ttl_s)
+            self._pull_next_ttl_sweep(target, now=current)
+        elif self._next_ttl_sweep_at is None and self._idle_ttl_s is None:
+            self._next_ttl_sweep_at = current + self._ttl_sweep_interval_s
+            if self._last_ttl_sweep_at is None:
+                self._last_ttl_sweep_at = current
+
+    def _on_retention_released(self, key: BlockKey) -> None:
+        record = self._block_record_map.get(key)
+        if record is None or record.pending_invalidation:
+            return
+        local = record.local_dram
+        if local is None and record.g3 is None:
+            return
+        if local is not None and (
+            local.retention_claims
+            or local.state is not _LocalDramState.READY
+            or local.pending_labels
+        ):
+            return
+        effective_ttl_s = record.ttl_s if record.ttl_s is not None else self._idle_ttl_s
+        if effective_ttl_s is None:
+            return
+        now = self._clock()
+        last_access = now if record.last_access is None else record.last_access
+        self._pull_next_ttl_sweep(last_access + effective_ttl_s, now=now)
+
+    def _sweep_idle_ttl(self, now: float | None = None) -> int:
+        """Expire idle blocks across LOCAL_G2 and G3; return queued key count."""
+        with self._state_lock:
+            if self._closed:
+                return 0
+            current = self._clock() if now is None else now
+            expired: list[BlockKey] = []
+            stale_ttl_keys: list[BlockKey] = []
+            earliest_expiry: float | None = None
+            if self._idle_ttl_s is not None:
+                candidates: Iterable[tuple[BlockKey, _BlockRecord | None]] = (
+                    self._block_record_map.items()
+                )
+            else:
+                candidates = [
+                    (key, self._block_record_map.get(key))
+                    for key in tuple(self._ttl_keys)
+                ]
+            for key, record in candidates:
+                if record is None:
+                    stale_ttl_keys.append(key)
+                    continue
+                local = record.local_dram
+                if local is None and record.g3 is None:
+                    if key in self._ttl_keys and not record.in_flight_ops:
+                        stale_ttl_keys.append(key)
+                    continue
+                effective_ttl_s = (
+                    record.ttl_s if record.ttl_s is not None else self._idle_ttl_s
+                )
+                if effective_ttl_s is None or record.pending_invalidation:
+                    continue
+                if local is not None and (
+                    local.retention_claims
+                    or local.state is not _LocalDramState.READY
+                    or local.pending_labels
+                ):
+                    continue
+                if record.last_access is None:
+                    record.last_access = current
+                    expiry = current + effective_ttl_s
+                    if earliest_expiry is None or expiry < earliest_expiry:
+                        earliest_expiry = expiry
+                    continue
+                expiry = record.last_access + effective_ttl_s
+                if current >= expiry:
+                    expired.append(key)
+                elif earliest_expiry is None or expiry < earliest_expiry:
+                    earliest_expiry = expiry
+            for key in stale_ttl_keys:
+                self._ttl_keys.pop(key, None)
+            queued: tuple[BlockKey, ...] = ()
+            if expired:
+                queued = self._invalidation_handler.submit(expired, include_g3=True)
+                self._drain_invalidation()
+            if self._idle_ttl_s is None and not self._ttl_keys:
+                self._last_ttl_sweep_at = None
+                self._next_ttl_sweep_at = None
+            else:
+                self._last_ttl_sweep_at = current
+                base_interval = (
+                    min(self._ttl_sweep_interval_s, self._idle_ttl_s)
+                    if self._idle_ttl_s is not None
+                    else self._ttl_sweep_interval_s
+                )
+                next_sweep = current + base_interval
+                if earliest_expiry is not None and earliest_expiry < next_sweep:
+                    next_sweep = earliest_expiry
+                self._next_ttl_sweep_at = next_sweep
+            return len(queued)
 
     def _notify_transfer_errors(self, progress_items: list[object]) -> None:
         # Notify before cleanup can return a buffer to its allocator. Retain the
@@ -1006,6 +1215,7 @@ class _KVCRCore:
     def _close_main_resources(self) -> None:
         self._remote_delivery_keys.clear()
         self._no_retain.clear()
+        self._ttl_keys.clear()
         # Every stage runs even if an earlier one failed: skipping the rest
         # would leak files and pins for a failure that says nothing about them.
         first_error: BaseException | None = None
@@ -1427,6 +1637,10 @@ class _KVCRCore:
         key = meta.block_key
         self._update_block_hash_index(key, self._block_record_map.get(key))
         if not meta.resident_tiers & {CacheTier.LOCAL_G2, CacheTier.G3}:
+            self._ttl_keys.pop(key, None)
+            record = self._block_record_map.get(key)
+            if record is not None:
+                record.ttl_s = None
             self._policy.on_remove(meta)
 
     def _block_meta(
@@ -1472,6 +1686,7 @@ class _KVCRCore:
             and not record.pending_invalidation
             and key not in self._retained_g3_keys
         ):
+            self._ttl_keys.pop(key, None)
             self._block_record_map.pop(key)
 
     def _complete(

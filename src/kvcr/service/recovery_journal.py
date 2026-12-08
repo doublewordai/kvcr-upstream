@@ -407,6 +407,7 @@ class _RecoveryMirror:
             record.in_flight_ops = None
             record.access_count = 0
             record.last_access = None
+            record.ttl_s = None
             if not _is_recoverable(record):
                 stale.append(key)
         for key in stale:

@@ -86,6 +86,8 @@ class _PoolRegistry:
         compatibility_digest: str,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        idle_ttl_ms: int | None = None,
+        ttl_sweep_interval_ms: int = 5000,
     ) -> None:
         self._pool_dir = Path(pool_dir).resolve()
         if not self._pool_dir.is_dir():
@@ -119,6 +121,8 @@ class _PoolRegistry:
                         owner=owner,
                         refusing=self._refusing.is_set,
                         heartbeat_timeout_seconds=heartbeat_timeout_seconds,
+                        idle_ttl_ms=idle_ttl_ms,
+                        ttl_sweep_interval_ms=ttl_sweep_interval_ms,
                         startup_timeout_seconds=startup_timeout_seconds,
                     )
                 except BaseException:
@@ -538,6 +542,8 @@ class _KVCRService:
         compatibility_digest: str,
         journal_bytes: int = _DEFAULT_JOURNAL_BYTES,
         heartbeat_timeout_seconds: float | None = None,
+        idle_ttl_ms: int | None = None,
+        ttl_sweep_interval_ms: int = 5000,
         startup_timeout_seconds: int | None = None,
     ) -> None:
         try:
@@ -563,6 +569,8 @@ class _KVCRService:
             compatibility_digest,
             heartbeat_timeout_seconds,
             startup_timeout_seconds,
+            idle_ttl_ms=idle_ttl_ms,
+            ttl_sweep_interval_ms=ttl_sweep_interval_ms,
         )
         try:
             self._server = _ThreadingUnixServer(
@@ -743,6 +751,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="opt in to early Guard promotion (minimum 1000 ms; default: pidfd-only)",
     )
     parser.add_argument(
+        "--idle-ttl-ms",
+        type=int,
+        default=None,
+        help="expire idle blocks after this many milliseconds (default: disabled)",
+    )
+    parser.add_argument(
+        "--ttl-sweep-interval-ms",
+        type=int,
+        default=5000,
+        help="idle-TTL sweep cadence in milliseconds (default: %(default)s ms)",
+    )
+    parser.add_argument(
         "--startup-timeout-seconds",
         type=int,
         default=int(_STARTUP_TIMEOUT_SECONDS),
@@ -786,6 +806,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         < float("inf")
     ):
         parser.error("--heartbeat-timeout-ms must be at least 1000 and finite")
+    if args.idle_ttl_ms is not None and args.idle_ttl_ms <= 0:
+        parser.error("--idle-ttl-ms must be positive")
+    if args.ttl_sweep_interval_ms <= 0:
+        parser.error("--ttl-sweep-interval-ms must be positive")
     if args.startup_timeout_seconds is not None and args.startup_timeout_seconds <= 0:
         parser.error("--startup-timeout-seconds must be positive")
     return args
@@ -834,6 +858,8 @@ def main() -> None:
                         else None
                     ),
                     startup_timeout_seconds=args.startup_timeout_seconds,
+                    idle_ttl_ms=args.idle_ttl_ms,
+                    ttl_sweep_interval_ms=args.ttl_sweep_interval_ms,
                 )
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
                 logger.info(
