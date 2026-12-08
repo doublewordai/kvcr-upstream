@@ -44,11 +44,9 @@ logger = logging.getLogger(__name__)
 
 def _normalize_g3_backend_options(config: G3Options) -> dict[str, str]:
     options = dict(config.backend_options)
-    if config.backend == "POSIX" and not any(
-        name in options for name in ("use_uring", "use_aio", "use_posix_aio")
-    ):
-        options["use_aio"] = "true"
-    return options
+    from ._backend_options import normalize_backend_options
+
+    return normalize_backend_options(config.backend, options)
 
 
 @dataclass(slots=True)
@@ -195,14 +193,11 @@ class _G3:
             raise ValueError("G3 file capacity must contain at least one complete slot")
         if not config.backend:
             raise ValueError("G3 NIXL backend must be non-empty")
-        if not all(
-            isinstance(key, str) and isinstance(value, str)
-            for key, value in config.backend_options.items()
-        ):
-            raise TypeError("G3 backend options must map strings to strings")
+        backend_options = _normalize_g3_backend_options(config)
 
         self._kvcr = kvcr
         self._config = config
+        self._backend_options = backend_options
         self._paths = paths
         self._slot_size = slot_size
         # Round down to complete slots within the per-file budget.
@@ -312,7 +307,7 @@ class _G3:
         backend = self._config.backend
         if backend not in agent.get_plugin_list():
             raise RuntimeError(f"NIXL {backend} plugin is not available")
-        configured = _normalize_g3_backend_options(self._config)
+        configured = dict(self._backend_options)
         if backend not in getattr(agent, "backends", {}):
             agent.create_backend(backend, configured)
         elif configured and any(

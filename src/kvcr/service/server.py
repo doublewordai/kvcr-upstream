@@ -200,6 +200,29 @@ class _PoolRegistry:
             raise KVCRServiceError(f"no claimable KVCR Guard {guard_index}")
         return guard
 
+    def configure_dram_backend(
+        self,
+        dram_backend: str | None,
+        dram_backend_options: dict[str, str] | None,
+    ) -> None:
+        """Apply service-level DRAM backend constraints and defaults to all Guards."""
+        from ..backends._backend_options import (
+            normalize_backend_options,
+            validate_backend_options,
+        )
+
+        if dram_backend is not None:
+            normalized_options = normalize_backend_options(
+                dram_backend,
+                {} if dram_backend_options is None else dram_backend_options,
+            )
+        elif dram_backend_options is not None:
+            normalized_options = validate_backend_options("DRAM", dram_backend_options)
+        else:
+            normalized_options = {}
+        for guard in self._guards.values():
+            guard.configure_dram_backend(dram_backend, normalized_options)
+
     def claim(
         self,
         guard_index: int,
@@ -537,6 +560,8 @@ class _KVCRService:
         pool_sizes_bytes: tuple[int, ...],
         compatibility_digest: str,
         journal_bytes: int = _DEFAULT_JOURNAL_BYTES,
+        dram_backend: str | None = None,
+        dram_backend_options: dict[str, str] | None = None,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
     ) -> None:
@@ -548,6 +573,20 @@ class _KVCRService:
             ) from error
         os.close(probe_pidfd)
         self.socket_path = Path(socket_path).resolve()
+        from ..backends._backend_options import (
+            normalize_backend_options,
+            validate_backend_options,
+        )
+
+        if dram_backend is not None:
+            dram_backend_options = normalize_backend_options(
+                dram_backend,
+                {} if dram_backend_options is None else dram_backend_options,
+            )
+        elif dram_backend_options is not None:
+            dram_backend_options = validate_backend_options(
+                "DRAM", dram_backend_options
+            )
         if not self.socket_path.parent.is_dir():
             raise ValueError(
                 f"KVCR socket directory does not exist: {self.socket_path.parent}"
@@ -570,6 +609,7 @@ class _KVCRService:
             )
             socket_stat = self.socket_path.stat(follow_symlinks=False)
             self._socket_identity = (socket_stat.st_dev, socket_stat.st_ino)
+            self._registry.configure_dram_backend(dram_backend, dram_backend_options)
         except BaseException:
             self._release_partial_construction()
             raise
@@ -715,6 +755,32 @@ def _parse_pool_sizes_gb(value: str) -> tuple[int, ...]:
     return sizes_bytes
 
 
+def _parse_backend_options(
+    raw_options: list[str] | tuple[str, ...] | None,
+) -> dict[str, str]:
+    """Parse repeatable KEY=VALUE backend option arguments into a string dict."""
+    options: dict[str, str] = {}
+    if not raw_options:
+        return options
+    for entry in raw_options:
+        if "=" not in entry:
+            raise ValueError(
+                f"invalid --dram-backend-option {entry!r}: expected KEY=VALUE"
+            )
+        key, value = entry.split("=", 1)
+        if not key.strip():
+            raise ValueError(
+                f"invalid --dram-backend-option {entry!r}: key must be non-empty"
+            )
+        if key != key.strip():
+            raise ValueError(
+                f"invalid --dram-backend-option {entry!r}: key must not have leading "
+                "or trailing whitespace"
+            )
+        options[key] = value
+    return options
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse and validate the service's command line."""
     parser = argparse.ArgumentParser()
@@ -754,6 +820,22 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="never place pools on hugetlbfs",
     )
     parser.add_argument(
+        "--dram-backend",
+        default=None,
+        help=(
+            "optional NIXL DRAM backend expected for Guard and worker claims "
+            "(e.g. UCX, LIBFABRIC)"
+        ),
+    )
+    parser.add_argument(
+        "--dram-backend-option",
+        action="append",
+        default=[],
+        dest="dram_backend_options",
+        metavar="KEY=VALUE",
+        help="repeatable NIXL DRAM backend option (KEY=VALUE) passed to Guard cores",
+    )
+    parser.add_argument(
         "--log-level",
         type=str.upper,
         choices=_LOG_LEVELS,
@@ -780,6 +862,30 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error(
                 "--health-dependency-url requires --health-port and a valid HTTP(S) URL"
             )
+    if args.dram_backend is not None and (
+        not args.dram_backend.strip() or args.dram_backend != args.dram_backend.strip()
+    ):
+        parser.error(
+            "--dram-backend must be a non-empty string without surrounding whitespace"
+        )
+    try:
+        from ..backends._backend_options import (
+            normalize_backend_options,
+            validate_backend_options,
+        )
+
+        parsed_backend_options = _parse_backend_options(args.dram_backend_options)
+        if args.dram_backend is not None:
+            parsed_backend_options = normalize_backend_options(
+                args.dram_backend, parsed_backend_options
+            )
+        elif parsed_backend_options:
+            parsed_backend_options = validate_backend_options(
+                "DRAM", parsed_backend_options
+            )
+    except (TypeError, ValueError) as error:
+        parser.error(str(error))
+    args.dram_backend_options = parsed_backend_options
     if args.heartbeat_timeout_ms is not None and not (
         _MIN_HEARTBEAT_TIMEOUT_SECONDS * 1000
         <= args.heartbeat_timeout_ms
@@ -826,6 +932,8 @@ def main() -> None:
                     args.socket_path,
                     args.pool_dir,
                     guard_count=args.guard_count,
+                    dram_backend=args.dram_backend,
+                    dram_backend_options=args.dram_backend_options,
                     pool_sizes_bytes=args.pool_sizes_bytes,
                     compatibility_digest=args.compatibility_digest,
                     heartbeat_timeout_seconds=(

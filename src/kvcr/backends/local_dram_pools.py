@@ -28,6 +28,7 @@ from ..types import (
     ReleaseHandle,
     ReleaseResult,
 )
+from ._backend_options import normalize_backend_options
 
 if TYPE_CHECKING:
     from ..runtime.core import _BlockRecord, _KVCRCore
@@ -207,6 +208,7 @@ class _LocalDramPools:
             raise ValueError("local DRAM pools must match pool_layouts")
         if not region.backend:
             raise ValueError("local DRAM NIXL backend must be non-empty")
+        normalize_backend_options(region.backend, region.backend_options)
 
         self._kvcr = kvcr
         self._source_state = _SourceState()

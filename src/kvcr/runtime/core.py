@@ -346,13 +346,24 @@ class _KVCRCore:
         )
         self._memory_regions = (framework_regions, kvcr_regions)
         _validate_memory_regions([*framework_regions.values(), *kvcr_regions.values()])
-        dram_backends: set[str] = set()
+        from ..backends._backend_options import merge_backend_options
+
+        dram_entries: list[tuple[str, Mapping[str, str]]] = []
         if self._local_dram is not None:
-            dram_backends.add(local_dram_config.backend)
+            dram_entries.append(
+                (local_dram_config.backend, local_dram_config.backend_options)
+            )
         if self.framework_control is not None:
-            dram_backends.add(backend_configs.remote_fw_dram.backend)
-        if not dram_backends:
+            dram_entries.append(
+                (
+                    backend_configs.remote_fw_dram.backend,
+                    backend_configs.remote_fw_dram.backend_options,
+                )
+            )
+        if not dram_entries:
             raise ValueError("at least one DRAM backend must be configured")
+        dram_backend_options = merge_backend_options(*dram_entries)
+        dram_backends = list(dram_backend_options)
 
         def initialize_progress(progress: _KVCRProgress) -> None:
             self._remote_fw_dram.initialize_progress(progress)
@@ -378,6 +389,7 @@ class _KVCRCore:
             self._remote_fw_dram.flush_progress,
             close_progress,
             nixl_agent_name=self.nixl_agent_name,
+            dram_backend_options=dram_backend_options,
             nixl_listen_port=self.config.nixl_listen_port,
             dram_backends=list(dram_backends),
             memory_regions=self._memory_regions,

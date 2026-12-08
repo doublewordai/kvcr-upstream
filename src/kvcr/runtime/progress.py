@@ -11,7 +11,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain
 from multiprocessing.connection import Connection
@@ -22,6 +22,7 @@ import numpy as np
 from nixl import nixl_agent, nixl_agent_config, nixlRemoteDisconnectError
 
 from .. import _nvtx
+from ..backends._backend_options import normalize_backend_options
 from ..types import BlockKey, OpEntryResult, OpEntryStatus, Reason, RegionDescriptor
 
 logger = logging.getLogger(__name__)
@@ -149,7 +150,8 @@ class _KVCRProgress:
         flush: _Flush,
         close: _Close,
         *,
-        dram_backends: list[str] = [],
+        dram_backends: Sequence[str] = (),
+        dram_backend_options: Mapping[str, Mapping[str, str]] | None = None,
         batch_size: int = 64,
         nixl_agent_name: str | None = None,
         nixl_listen_port: int | None = None,
@@ -171,7 +173,16 @@ class _KVCRProgress:
         self._disconnected_remote_agents: set[str] = set()
         self._next_transfer_id = 0
         self._nixl_listen_port = nixl_listen_port
-        self._dram_backends = dram_backends
+        normalized_options = (
+            {
+                backend: normalize_backend_options(backend, options)
+                for backend, options in dram_backend_options.items()
+            }
+            if dram_backend_options is not None
+            else {}
+        )
+        self._dram_backends = list(dict.fromkeys((*dram_backends, *normalized_options)))
+        self._dram_backend_options = normalized_options
         self._memory_regions = (
             memory_regions if memory_regions is not None else ({}, {})
         )
@@ -810,16 +821,45 @@ class _KVCRProgress:
         if self._nixl_agent is None and self._nixl_agent_name is not None:
             if self._nixl_listen_port is None:
                 raise RuntimeError("KVCR NIXL listen port is not configured")
-            self._nixl_agent = nixl_agent(
+            default_backends: list[str] = []
+            configured_backends: list[tuple[str, dict[str, str]]] = []
+            for backend in self._dram_backends:
+                configured = self._dram_backend_options.get(backend, {})
+                if configured:
+                    configured_backends.append((backend, configured))
+                else:
+                    default_backends.append(backend)
+            agent = nixl_agent(
                 self._nixl_agent_name,
                 nixl_agent_config(
                     num_threads=4,
                     capture_telemetry=True,
                     enable_listen_thread=True,
                     listen_port=self._nixl_listen_port,
-                    backends=self._dram_backends,
+                    backends=default_backends,
                 ),
             )
+            self._nixl_agent = agent
+            for backend, configured in configured_backends:
+                if (
+                    hasattr(agent, "get_plugin_list")
+                    and backend not in agent.get_plugin_list()
+                ):
+                    raise RuntimeError(f"NIXL {backend} plugin is not available")
+                if backend not in getattr(agent, "backends", {}):
+                    init_params = dict(configured)
+                    if backend in ("UCX", "LIBFABRIC", "OBJ"):
+                        init_params.setdefault("num_threads", "4")
+                    elif backend == "GDS_MT":
+                        init_params.setdefault("thread_count", "4")
+                    elif backend == "UCCL":
+                        init_params.setdefault("num_cpus", "4")
+                    agent.create_backend(backend, init_params)
+                elif hasattr(agent, "get_backend_params") and any(
+                    agent.get_backend_params(backend).get(key) != value
+                    for key, value in configured.items()
+                ):
+                    raise ValueError(f"incompatible options for NIXL backend {backend}")
 
     def _register_memory_regions(self) -> None:
         if self._nixl_agent is None or not any(self._memory_regions):

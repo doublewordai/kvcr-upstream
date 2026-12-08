@@ -8,6 +8,12 @@ from typing import Protocol
 
 import msgspec
 
+from .backends._backend_options import (
+    normalize_backend_options as normalize_backend_options,
+)
+from .backends._backend_options import (
+    validate_backend_options as validate_backend_options,
+)
 from .types import (
     BlockKey,
     InventoryEvent,
@@ -40,6 +46,7 @@ def _validate_pool_layouts(pool_layouts: PoolBlockLayouts) -> None:
 class LocalDramOptions(msgspec.Struct, frozen=True):
     pools: LocalDramRegions
     backend: str = "UCX"
+    backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
 
 # Early pinning optimization was considered, but its complexity outweighed the benefit.
@@ -48,6 +55,7 @@ class RemoteFWDramOptions(msgspec.Struct, frozen=True):
     opportunistic_query: bool = False
     metadata_retry_interval_ms: int = 100
     backend: str = "UCX"
+    backend_options: Mapping[str, str] = msgspec.field(default_factory=dict)
 
 
 class G3Options(msgspec.Struct, frozen=True, kw_only=True):

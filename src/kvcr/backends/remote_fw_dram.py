@@ -43,6 +43,7 @@ from ..types import (
     OpHandle,
     Reason,
 )
+from ._backend_options import normalize_backend_options
 from .dangling_ops import _DanglingOps, _SourceWriteStatus
 from .remote_ops import (
     _CONTROL_DECODER,
@@ -113,6 +114,7 @@ class _RemoteFWDram:
             raise ValueError("metadata_retry_interval_ms must be positive")
         if not options.backend:
             raise ValueError("remote framework DRAM NIXL backend must be non-empty")
+        normalize_backend_options(options.backend, options.backend_options)
         self._framework_pinning = kvcr._request_pin_callback is not None
         if (
             self._framework_pinning

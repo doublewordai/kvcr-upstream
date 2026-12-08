@@ -393,6 +393,8 @@ class _Guard:
         # Owned by the current primary.
         self._control: ZmqPeerControlChannel | None = None
         self._configured: _TierConfig | None = None
+        self._dram_backend: str | None = None
+        self._dram_backend_options: dict[str, str] = {}
         self._recovery = _RecoveryState(spec, compatibility_digest, pool_sizes_bytes)
         self._core = None
         # Released cores still registering; _poll closes each once registered.
@@ -941,10 +943,69 @@ class _Guard:
         The first claim fixes configuration for the service's lifetime: the
         bytes stay, and a changed block size or G3 path order misnames every slot.
         """
-        if self._configured is not None and self._configured != tier_config:
-            raise RecoveryMirrorError(
-                "KVCR pool was claimed with another tier configuration"
+        if (
+            self._dram_backend is not None
+            and tier_config.remote_fw_dram_backend != self._dram_backend
+        ):
+            raise KVCRServiceError(
+                f"KVCR Guard expects DRAM backend {self._dram_backend!r}, "
+                f"got {tier_config.remote_fw_dram_backend!r}"
             )
+        effective_options = self._merged_dram_backend_options(tier_config)
+        if self._configured is not None:
+            import msgspec
+
+            configured_effective = msgspec.structs.replace(
+                self._configured,
+                remote_fw_dram_backend_options=self._merged_dram_backend_options(
+                    self._configured
+                ),
+            )
+            incoming_effective = msgspec.structs.replace(
+                tier_config,
+                remote_fw_dram_backend_options=effective_options,
+            )
+            if configured_effective != incoming_effective:
+                raise RecoveryMirrorError(
+                    "KVCR pool was claimed with another tier configuration"
+                )
+
+    def configure_dram_backend(
+        self,
+        dram_backend: str | None,
+        dram_backend_options: Mapping[str, str] | None,
+    ) -> None:
+        """Set service-level DRAM backend constraints and default options."""
+        from ..backends._backend_options import (
+            normalize_backend_options,
+            validate_backend_options,
+        )
+
+        if dram_backend is not None:
+            normalized_dram_options = normalize_backend_options(
+                dram_backend,
+                {} if dram_backend_options is None else dram_backend_options,
+            )
+        elif dram_backend_options is not None:
+            normalized_dram_options = validate_backend_options(
+                "DRAM", dram_backend_options
+            )
+        else:
+            normalized_dram_options = {}
+        self._dram_backend = dram_backend
+        self._dram_backend_options = normalized_dram_options
+
+    def _merged_dram_backend_options(self, tier_config: _TierConfig) -> dict[str, str]:
+        from ..backends._backend_options import merge_backend_options
+
+        backend = tier_config.remote_fw_dram_backend
+        try:
+            return merge_backend_options(
+                (backend, self._dram_backend_options),
+                (backend, tier_config.remote_fw_dram_backend_options),
+            )[backend]
+        except ValueError as error:
+            raise KVCRServiceError(str(error)) from error
 
     def _poll(self) -> bool:
         """Mirror what is waiting; True if more remains. The batch bounds a
@@ -1052,6 +1113,8 @@ class _Guard:
     def _prepare_core(self) -> None:
         """Register the Guard's pool without accepting control traffic."""
 
+        dram_backend = self._configured.remote_fw_dram_backend
+        dram_backend_options = self._merged_dram_backend_options(self._configured)
         dram = LocalDramOptions(
             [
                 (
@@ -1061,7 +1124,8 @@ class _Guard:
                 )
                 for pool in self._recovery.pools
             ],
-            self._configured.remote_fw_dram_backend,
+            dram_backend,
+            dram_backend_options,
         )
         self._log_promotion_stage("core_init_start")
         core = _KVCRCore(
@@ -1076,7 +1140,8 @@ class _Guard:
                 local_dram=dram,
                 g3=None,
                 remote_fw_dram=RemoteFWDramOptions(
-                    backend=self._configured.remote_fw_dram_backend
+                    backend=dram_backend,
+                    backend_options=dict(dram_backend_options),
                 ),
             ),
         )
