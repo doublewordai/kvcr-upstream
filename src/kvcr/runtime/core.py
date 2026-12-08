@@ -81,6 +81,68 @@ _Clock = Callable[[], float]
 _RecordDuration = Callable[[str, float | None, str], None]
 _RecordTransfer = Callable[[str, float | None, bool, int, int], None]
 
+_MANAGED_INVENTORY_TIERS: tuple[CacheTier, ...] = (
+    CacheTier.LOCAL_G2,
+    CacheTier.G3,
+)
+
+
+def _resolve_inventory_tiers(
+    tiers: Collection[CacheTier] | None,
+) -> tuple[CacheTier, ...]:
+    if tiers is None:
+        return _MANAGED_INVENTORY_TIERS
+    requested: set[CacheTier] = set()
+    for tier in tiers:
+        if not isinstance(tier, CacheTier) or tier not in _MANAGED_INVENTORY_TIERS:
+            raise ValueError(
+                "inventory_snapshot only supports managed tiers "
+                f"(LOCAL_G2, G3), got {tier!r}"
+            )
+        requested.add(tier)
+    return tuple(tier for tier in _MANAGED_INVENTORY_TIERS if tier in requested)
+
+
+def _snapshot_block_records(
+    records: Mapping[BlockKey, "_BlockRecord"],
+    tiers: tuple[CacheTier, ...],
+    g3_pending_check: Callable[[BlockKey], bool] | None = None,
+) -> list[InventoryEvent]:
+    if not tiers:
+        return []
+    include_g2 = CacheTier.LOCAL_G2 in tiers
+    include_g3 = CacheTier.G3 in tiers
+    local_g2_keys: list[BlockKey] = []
+    g3_keys: list[BlockKey] = []
+    for key, record in records.items():
+        if include_g2 and not record.pending_invalidation:
+            local_dram = record.local_dram
+            if (
+                local_dram is not None
+                and local_dram.state is _LocalDramState.READY
+                and not local_dram.pending_labels
+                and not local_dram.retire_on_release
+                and local_dram.key_layout is not None
+                and len(local_dram.slots) == len(local_dram.key_layout)
+            ):
+                local_g2_keys.append(key)
+        if include_g3 and record.g3 is not None:
+            g3_pending = record.pending_invalidation and (
+                g3_pending_check(key)
+                if g3_pending_check is not None
+                else record.local_dram is None
+            )
+            if not g3_pending:
+                g3_keys.append(key)
+    events: list[InventoryEvent] = []
+    if local_g2_keys:
+        events.append(
+            InventoryEvent(tuple(sorted(local_g2_keys)), CacheTier.LOCAL_G2, False)
+        )
+    if g3_keys:
+        events.append(InventoryEvent(tuple(sorted(g3_keys)), CacheTier.G3, False))
+    return events
+
 
 def _validate_memory_regions(regions: list[RegionDescriptor]) -> None:
     maximum = (1 << 64) - 1
@@ -932,6 +994,23 @@ class _KVCRCore:
     ) -> bool:
         # TODO: Implement best-effort cancellation for fetch and deliver entries.
         return False
+
+    def inventory_snapshot(
+        self, *, tiers: Collection[CacheTier] | None = None
+    ) -> list[InventoryEvent]:
+        """Return a point-in-time inventory snapshot for managed tiers."""
+        selected = _resolve_inventory_tiers(tiers)
+        self._progress.raise_if_failed()
+        with self._state_lock:
+            if self._closed:
+                return []
+            return _snapshot_block_records(
+                self._block_record_map,
+                selected,
+                g3_pending_check=getattr(
+                    self._invalidation_handler, "targets_g3", None
+                ),
+            )
 
     def get_stats(self) -> TelemetryStats | None:
         self._progress.raise_if_failed()

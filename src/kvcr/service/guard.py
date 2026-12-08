@@ -226,7 +226,7 @@ class _RecoveryState:
     def poll(self) -> bool:
         """Mirror one bounded journal batch; True if more may remain."""
         mirror = self.mirror
-        if mirror is None:
+        if mirror is None or self._journal is None:
             return False
         try:
             for _ in range(_POLL_BATCH):
@@ -402,6 +402,7 @@ class _Guard:
             "claim": self._claim,
             "release": self._stand_down,
             "abort": self._abort,
+            "inventory_snapshot": self._inventory_snapshot,
             "close": self._close,
         }
         self._thread = threading.Thread(
@@ -442,13 +443,15 @@ class _Guard:
 
     def start(self) -> None:
         """Attach the pool and begin the lifecycle thread, before any claim."""
-        if self._started:
-            raise RuntimeError("Guard preparation was already attempted")
-        self._started = True
+        with self._phase_lock:
+            if self._started:
+                raise RuntimeError("Guard preparation was already attempted")
+            self._started = True
         # Attaching is not thread-affine; done here so a failure surfaces
         # directly, with nothing to tear down.
         self._recovery.prepare()
-        self._thread.start()
+        with self._phase_lock:
+            self._thread.start()
 
     def claim(
         self, liveness: PidfdLiveness, tier_config: _TierConfig, bind: tuple[str, int]
@@ -482,6 +485,33 @@ class _Guard:
         serving Guard may resume; otherwise an ordinary release.
         """
         self._end_lease(lease, "abort")
+
+    def inventory_snapshot(self, *, include_retained_g3: bool = False) -> list[Any]:
+        """Return a point-in-time inventory snapshot from the Guard actor."""
+        if threading.current_thread() is self._thread:
+            return self._inventory_snapshot(include_retained_g3)
+        with self._phase_lock:
+            if self._failure is not None:
+                raise self._failure
+            if self._closing or self._closed or self._phase is _Phase.CLOSED:
+                return []
+            started = self._started
+            alive = self._thread.is_alive()
+            if not alive and (
+                started or (not self._serving and self._recovery.mirror is None)
+            ):
+                return []
+        if not alive:
+            return self._inventory_snapshot(include_retained_g3)
+        try:
+            return self._submit(_Command("inventory_snapshot", (include_retained_g3,)))
+        except KVCRServiceError:
+            with self._phase_lock:
+                if self._failure is not None:
+                    raise self._failure
+                if self._closing or self._closed or self._phase is _Phase.CLOSED:
+                    return []
+            raise
 
     def _end_lease(self, lease: "_Lease", operation: str) -> None:
         """Queue a release or abort; a stale lease is a no-op. Absorbed during
@@ -609,6 +639,7 @@ class _Guard:
 
     def _serve_commands(self) -> None:
         draining = False
+        last_maintenance = time.monotonic()
         while True:
             self._last_progress = time.monotonic()
             try:
@@ -629,6 +660,7 @@ class _Guard:
             except queue.Empty:
                 self._observe_holder()
                 draining = self._poll()
+                last_maintenance = time.monotonic()
                 continue
             if command.operation in ("release", "abort"):
                 with self._phase_lock:
@@ -639,19 +671,26 @@ class _Guard:
                         self._reserved = _Phase.RELEASING
                 if not current:
                     command.future.set_result(None)
+                    if time.monotonic() - last_maintenance >= _POLL_SECONDS:
+                        self._observe_holder()
+                        draining = self._poll()
+                        last_maintenance = time.monotonic()
                     continue
+            read_only = command.operation == "inventory_snapshot"
             failed: BaseException | None = None
             try:
                 result = self._ops[command.operation](*command.args)
             except BaseException as error:  # noqa: BLE001 - returned to caller
                 failed = error
-                with self._phase_lock:
-                    # The one rollback point: success commits a stable phase itself.
-                    self._reserved = None
+                if not read_only:
+                    with self._phase_lock:
+                        # The one rollback point: success commits a stable phase itself.
+                        self._reserved = None
                 command.future.set_exception(error)
             else:
-                with self._phase_lock:
-                    self._reserved = None
+                if not read_only:
+                    with self._phase_lock:
+                        self._reserved = None
                 command.future.set_result(result)
             if command.operation == "close":
                 if failed is not None:
@@ -660,6 +699,10 @@ class _Guard:
                         self._failure = failed
                         self._phase = _Phase.FAILED
                 return
+            if time.monotonic() - last_maintenance >= _POLL_SECONDS:
+                self._observe_holder()
+                draining = self._poll()
+                last_maintenance = time.monotonic()
 
     def _log_promotion_stage(self, stage: str) -> None:
         if logger.isEnabledFor(logging.DEBUG):
@@ -863,6 +906,40 @@ class _Guard:
             self._failure_callback(self, error)
         except BaseException:  # noqa: BLE001 - retain the original failure
             logger.exception("Failed to notify KVCR-Service of Guard failure")
+
+    def _inventory_snapshot(self, include_retained_g3: bool = False) -> list[Any]:
+        from ..runtime.core import _snapshot_block_records
+        from ..types import CacheTier, InventoryEvent
+
+        with self._phase_lock:
+            if self._failure is not None:
+                raise self._failure
+            if self._closing or self._closed or self._phase is _Phase.CLOSED:
+                return []
+        if self._serving:
+            core = self._core
+            if core is None:
+                return []
+            events = list(core.inventory_snapshot(tiers=(CacheTier.LOCAL_G2,)))
+            if include_retained_g3 and self._recovery._g3_records:
+                events.append(
+                    InventoryEvent(
+                        tuple(sorted(self._recovery._g3_records)),
+                        CacheTier.G3,
+                        False,
+                    )
+                )
+            return events
+        self._recovery.poll()
+        mirror = self._recovery.mirror
+        if mirror is None:
+            return []
+        tiers = (
+            (CacheTier.LOCAL_G2, CacheTier.G3)
+            if include_retained_g3
+            else (CacheTier.LOCAL_G2,)
+        )
+        return _snapshot_block_records(mirror._records, tiers)
 
     def _close(self) -> None:
         self._close_resources()

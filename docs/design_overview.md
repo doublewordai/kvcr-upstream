@@ -241,6 +241,7 @@ class InventoryEvent:
 
 # KVCR -> integration
 inventory_sink(event: InventoryEvent)
+kvcr.inventory_snapshot(tiers=None) -> list[InventoryEvent] # point-in-time managed-tier snapshot for attach/resync
 
 # Router -> KVCR, directly or through the framework
 kvcr.submit_hint(hints, request_id=None) # hints must conform to the defined hint protocol
@@ -251,7 +252,7 @@ kvcr.discard_hint(request_id) # request is over or its hints should be discarded
 
 The router maintains an eventually-consistent global prefix inventory for cache-aware request routing. The router is the routing-key authority and supplies the hash of a request's content-derived `BlockKey` values. A `BlockKey` identifies one cacheable KV unit, while a `BlockKeyList` is an ordered exact request path rather than an implicit prefix expansion. The framework normally passes these keys unchanged to the KVCR; an integration with distinct local hashes translates them at its boundary. The key space may be namespaced by model version, quantization, KV layout, tenant, or hash algorithm, and the KVCR treats each full key as opaque.
 
-Framework-owned memory is reported through the framework's existing router event path. If needed, `tier_enter`/`tier_exit` reporting or `inventory_snapshot()` can be added to the KVCR API later.
+Framework-owned memory is reported through the framework's existing router event path. `inventory_snapshot(tiers=None)` returns a deterministic point-in-time list of `InventoryEvent(..., removed=False)` entries for ready residencies across managed tiers (`LOCAL_G2`, `G3`), enabling initial state-agent attach, sequence-gap resync, and post-Guard recovery reconciliation. If needed, `tier_enter`/`tier_exit` reporting can be added to the KVCR API later.
 
 KVCR-owned inventory events use the same `BlockKey` values as fetch and `submit_hint` in the normal case. KVCR deliberately reports only the affected keys, tier, and whether the residency was removed. KVCR delivers each event to `inventory_sink`; the framework or local indexer owns any buffering or batching for publication. Each event may contain multiple keys and is tier-specific because one block may be present in several tiers at once.
 

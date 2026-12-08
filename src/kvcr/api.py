@@ -31,6 +31,7 @@ from .service.protocol import KVCRPoolHold
 from .types import (
     BlockKey,
     CacheTier,
+    InventoryEvent,
     KVCRStartupError,
     MemoryRef,
     OpHandle,
@@ -213,6 +214,12 @@ class KVCR:
     ) -> bool:
         """Best-effort abort an operation or selected entries."""
         return self._core.abort(op_handle, keys)
+
+    def inventory_snapshot(
+        self, *, tiers: Collection[CacheTier] | None = None
+    ) -> list[InventoryEvent]:
+        """Return a point-in-time inventory snapshot for managed tiers."""
+        return self._core.inventory_snapshot(tiers=tiers)
 
     def get_stats(self) -> TelemetryStats | None:
         """Return telemetry state when telemetry is enabled."""
