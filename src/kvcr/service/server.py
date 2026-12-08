@@ -296,6 +296,15 @@ class _PoolRegistry:
         logger.critical("KVCR Guard %d failed", guard_index)
         self.on_uncontained_failure(error)
 
+    def configure_control_auth(self, control_auth: Any) -> None:
+        """Validate and apply opt-in ZeroMQ CURVE control auth to every Guard."""
+        if control_auth is not None:
+            from ..runtime.curve_auth import resolve_curve_auth
+
+            resolve_curve_auth(control_auth)
+        for guard in self._guards.values():
+            guard.configure_control_auth(control_auth)
+
 
 def _open_pool_fd(spec: KVCRPoolSpec) -> int:
     """A fresh open-file-description of the pool: flock belongs to it, so the
@@ -539,6 +548,7 @@ class _KVCRService:
         journal_bytes: int = _DEFAULT_JOURNAL_BYTES,
         heartbeat_timeout_seconds: float | None = None,
         startup_timeout_seconds: int | None = None,
+        control_auth: Any = None,
     ) -> None:
         try:
             probe_pidfd = os.pidfd_open(os.getpid())
@@ -552,6 +562,18 @@ class _KVCRService:
             raise ValueError(
                 f"KVCR socket directory does not exist: {self.socket_path.parent}"
             )
+        from ..runtime.curve_auth import load_curve_auth_from_env, resolve_curve_auth
+
+        effective_auth = (
+            load_curve_auth_from_env() if control_auth is None else control_auth
+        )
+        # Validate CURVE configuration eagerly before touching sockets or pools.
+        resolve_curve_auth(effective_auth)
+        guard_control_auth = (
+            effective_auth
+            if (control_auth is not None or effective_auth.enabled)
+            else None
+        )
         # One daemon owns a socket path: the deployment runs a single service
         # per pod and clears the path before starting it.
         _unlink_stale_socket(self.socket_path)
@@ -564,6 +586,7 @@ class _KVCRService:
             heartbeat_timeout_seconds,
             startup_timeout_seconds,
         )
+        self._registry.configure_control_auth(guard_control_auth)
         try:
             self._server = _ThreadingUnixServer(
                 self.socket_path, self._registry, compatibility_digest
@@ -728,6 +751,44 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         required=True,
     )
     parser.add_argument("--compatibility-digest", required=True)
+    from ..config import CurveAuthConfig
+    from ..runtime.curve_auth import (
+        ENV_CONTROL_AUTH,
+        ENV_CONTROL_AUTHORIZED_KEYS,
+        ENV_CONTROL_KEY_FILE,
+        ENV_CONTROL_PREVIOUS_KEY_FILE,
+        parse_authorized_keys,
+        parse_control_auth_flag,
+        parse_previous_key_files,
+        resolve_curve_auth,
+    )
+
+    parser.add_argument(
+        "--control-auth",
+        default=None,
+        help=(
+            "peer control channel authentication mode "
+            "('curve'/true/on/1 to enable, 'none'/false/off/0 to disable; "
+            f"default: {ENV_CONTROL_AUTH})"
+        ),
+    )
+    parser.add_argument(
+        "--control-key-file",
+        default=None,
+        help=(
+            "path to ZeroMQ CURVE secret key file for peer control channels "
+            f"(default: {ENV_CONTROL_KEY_FILE})"
+        ),
+    )
+    parser.add_argument(
+        "--control-previous-key-file",
+        action="append",
+        default=None,
+        help=(
+            "path to a previous ZeroMQ CURVE secret key file for key rotation; "
+            f"repeatable (default: {ENV_CONTROL_PREVIOUS_KEY_FILE})"
+        ),
+    )
     parser.add_argument("--health-host", default="127.0.0.1")
     parser.add_argument(
         "--health-port", type=int, help="enable /live and /ready HTTP probes"
@@ -762,6 +823,49 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.guard_count < 1:
         parser.error("--guard-count must be at least 1")
+    raw_control_auth = (
+        args.control_auth
+        if args.control_auth is not None
+        else os.environ.get(ENV_CONTROL_AUTH)
+    )
+    try:
+        control_auth_enabled = parse_control_auth_flag(raw_control_auth)
+    except ValueError as error:
+        parser.error(str(error))
+    raw_key_file = (
+        args.control_key_file
+        if args.control_key_file is not None
+        else os.environ.get(ENV_CONTROL_KEY_FILE)
+    )
+    control_key_file = (
+        raw_key_file.strip()
+        if raw_key_file is not None and raw_key_file.strip()
+        else None
+    )
+    if args.control_previous_key_file is not None:
+        previous_files: list[str] = []
+        for item in args.control_previous_key_file:
+            stripped = item.strip()
+            if not stripped:
+                parser.error("--control-previous-key-file must be non-empty")
+            previous_files.append(stripped)
+        previous_key_files = tuple(previous_files)
+    else:
+        previous_key_files = parse_previous_key_files(
+            os.environ.get(ENV_CONTROL_PREVIOUS_KEY_FILE)
+        )
+    authorized_keys = parse_authorized_keys(os.environ.get(ENV_CONTROL_AUTHORIZED_KEYS))
+    control_auth_config = CurveAuthConfig(
+        enabled=control_auth_enabled,
+        key_file=control_key_file,
+        previous_key_files=previous_key_files,
+        authorized_public_keys=authorized_keys,
+    )
+    try:
+        resolve_curve_auth(control_auth_config)
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.error(str(error))
+    args.control_auth = control_auth_config
     if args.health_port is not None and not 1 <= args.health_port <= 65535:
         parser.error("--health-port must be between 1 and 65535")
     if not 1 < args.health_timeout_seconds < float("inf"):
@@ -828,6 +932,7 @@ def main() -> None:
                     guard_count=args.guard_count,
                     pool_sizes_bytes=args.pool_sizes_bytes,
                     compatibility_digest=args.compatibility_digest,
+                    control_auth=args.control_auth,
                     heartbeat_timeout_seconds=(
                         args.heartbeat_timeout_ms / 1000
                         if args.heartbeat_timeout_ms is not None

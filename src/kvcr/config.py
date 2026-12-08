@@ -136,6 +136,28 @@ class KeyAdapter(Protocol):
     def decode_from_router(self, router_key: int | bytes) -> BlockKey: ...
 
 
+class CurveAuthConfig(msgspec.Struct, frozen=True, kw_only=True):
+    """Opt-in ZeroMQ CURVE mutual authentication for peer control channels."""
+
+    enabled: bool = False
+    key_file: str | None = None
+    previous_key_files: tuple[str, ...] = ()
+    authorized_public_keys: tuple[str | bytes, ...] = ()
+    server_public_key: str | bytes | None = None
+    peer_public_keys: Mapping[str, str | bytes] = msgspec.field(default_factory=dict)
+    zap_domain: str = "kvcr"
+
+    @classmethod
+    def from_env(
+        cls,
+        env: Mapping[str, str] | None = None,
+    ) -> "CurveAuthConfig":
+        """Build a CURVE auth config from ``KVCR_CONTROL_*`` environment variables."""
+        from .runtime.curve_auth import load_curve_auth_from_env
+
+        return load_curve_auth_from_env(env)
+
+
 class KVCRConfig(msgspec.Struct, frozen=True):
     nixl_agent_name: str
     pool_layouts: PoolBlockLayouts
@@ -145,6 +167,7 @@ class KVCRConfig(msgspec.Struct, frozen=True):
     capacity_low_watermark_percent: float = 0
     nixl_listen_port: int | None = None
     startup_timeout_seconds: int | None = None
+    control_auth: CurveAuthConfig | None = None
 
 
 class KVCRGuardConfig(msgspec.Struct, frozen=True):

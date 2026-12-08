@@ -12,6 +12,7 @@ from .api import (
     UNSERVED_BLOCKS_METRIC,
     KVCRBindings,
 )
+from .config import CurveAuthConfig
 from .hints import ROUTER_HINT_CAPABILITIES, ROUTER_HINT_KEY
 from .runtime.control_channels import (
     KVCRGuardProtocolError,
@@ -26,6 +27,7 @@ from .service.protocol import (
 )
 
 __all__ = [
+    "CurveAuthConfig",
     "DURATION_METRIC",
     "KVCR",
     "STATE_METRIC",

@@ -226,6 +226,28 @@ class _KVCRCore:
         self._release_pin_callback = bindings.release_pin
         self._cancel_pin_request_callback = bindings.cancel_pin_request
         self.framework_control = bindings.framework_control
+        self._resolved_control_auth = None
+        if self.config.control_auth is not None:
+            from .curve_auth import ResolvedCurveAuth, resolve_curve_auth
+
+            resolved_auth = resolve_curve_auth(self.config.control_auth)
+            self._resolved_control_auth = resolved_auth
+            if resolved_auth is not None and self.framework_control is not None:
+                channel_auth = getattr(self.framework_control, "_resolved_auth", None)
+                if (
+                    not isinstance(channel_auth, ResolvedCurveAuth)
+                    or channel_auth.active_public_z85 != resolved_auth.active_public_z85
+                    or channel_auth.allowed_client_public_keys_raw
+                    != resolved_auth.allowed_client_public_keys_raw
+                    or channel_auth.default_server_public_z85
+                    != resolved_auth.default_server_public_z85
+                    or channel_auth.peer_public_keys_z85
+                    != resolved_auth.peer_public_keys_z85
+                ):
+                    raise ValueError(
+                        "KVCRConfig.control_auth requires framework_control with "
+                        "matching ZeroMQ CURVE authentication"
+                    )
         self._key_adapter = bindings.key_adapter
         self._inventory_sink_callback = bindings.inventory_sink
         self._capacity_needed_callback = bindings.capacity_needed_callback

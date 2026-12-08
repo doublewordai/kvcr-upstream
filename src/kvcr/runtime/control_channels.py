@@ -21,6 +21,17 @@ from typing import TypeVar
 import msgspec
 import zmq
 
+from ..config import CurveAuthConfig
+from .curve_auth import (
+    ResolvedCurveAuth,
+    ZapDomainRegistration,
+    configure_client_socket,
+    configure_server_socket,
+    load_curve_auth_from_env,
+    register_zap_domain,
+    resolve_curve_auth,
+)
+
 logger = logging.getLogger(__name__)
 
 _FRAME_HEADER = struct.Struct("!I")
@@ -188,12 +199,16 @@ class ZmqPeerControlChannel:
     _outgoing: dict[str, zmq.Socket]
     _input_poller: zmq.Poller | None
     _input_wake_fd: int | None
+    _auth_config: CurveAuthConfig
+    _resolved_auth: ResolvedCurveAuth | None
+    _zap_registration: ZapDomainRegistration | None
 
     def __init__(
         self,
         bind_host: str,
         bind_port: int,
         advertise_host: str,
+        auth: CurveAuthConfig | None = None,
     ) -> None:
         if bind_port <= 0:
             raise ValueError("KVCR control_port must be configured")
@@ -208,9 +223,17 @@ class ZmqPeerControlChannel:
         self._outgoing = {}
         self._input_poller = None
         self._input_wake_fd = None
+        effective_auth = load_curve_auth_from_env() if auth is None else auth
+        self._auth_config = effective_auth
+        self._resolved_auth = resolve_curve_auth(effective_auth)
+        self._zap_registration = None
 
     @classmethod
-    def from_shared_listener(cls, listener: socket.socket) -> "ZmqPeerControlChannel":
+    def from_shared_listener(
+        cls,
+        listener: socket.socket,
+        auth: CurveAuthConfig | None = None,
+    ) -> "ZmqPeerControlChannel":
         """Take ownership of a pre-bound TCP listener received by the service."""
         if listener.family != socket.AF_INET:
             raise ValueError("KVCR control listener must use TCP")
@@ -219,7 +242,7 @@ class ZmqPeerControlChannel:
         if listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1:
             raise ValueError("KVCR control listener must already be listening")
         host, port = listener.getsockname()[:2]
-        channel = cls(host, int(port), host)
+        channel = cls(host, int(port), host, auth=auth)
         channel.adopt_listener(listener.detach())
         # The service cannot reconstruct the primary's advertised host; the
         # Guard replies using routes reflected in incoming requests.
@@ -252,6 +275,8 @@ class ZmqPeerControlChannel:
         self.endpoint = f"tcp://{self._advertise_host}:{int(port)}"
 
     def initialize(self) -> None:
+        if self._socket is not None:
+            raise RuntimeError("KVCR control channel is already initialized")
         if self._listener is None:
             self._listener = socket.create_server((self._bind_host, self._bind_port))
         self._ctx = zmq.Context.instance()
@@ -259,6 +284,17 @@ class ZmqPeerControlChannel:
         self._socket.linger = 0
         adopted_fd = os.dup(self._listener.fileno())
         try:
+            if self._resolved_auth is not None:
+                self._zap_registration = register_zap_domain(
+                    self._ctx,
+                    self._resolved_auth.zap_domain_prefix,
+                    self._resolved_auth.allowed_client_public_keys_raw,
+                )
+                configure_server_socket(
+                    self._socket,
+                    self._resolved_auth,
+                    self._zap_registration.domain,
+                )
             self._socket.setsockopt(zmq.USE_FD, adopted_fd)
             self._socket.bind(self._bind_endpoint)
         except BaseException:
@@ -267,6 +303,9 @@ class ZmqPeerControlChannel:
             os.close(adopted_fd)
             self._socket.close()
             self._socket = None
+            if self._zap_registration is not None:
+                self._zap_registration.close()
+                self._zap_registration = None
             raise
         self._input_poller = zmq.Poller()
         self._input_poller.register(self._socket, zmq.POLLIN)
@@ -279,11 +318,16 @@ class ZmqPeerControlChannel:
             socket = self._ctx.socket(zmq.PUSH)
             socket.linger = 0
             try:
+                if self._resolved_auth is not None:
+                    configure_client_socket(socket, self._resolved_auth, endpoint)
                 socket.connect(endpoint)
             except zmq.ZMQError:
                 logger.warning("KVCR control connect failed to %s", endpoint)
                 socket.close()
                 return False
+            except BaseException:
+                socket.close()
+                raise
             self._outgoing[endpoint] = socket
         try:
             socket.send(message, flags=zmq.NOBLOCK)
@@ -341,6 +385,9 @@ class ZmqPeerControlChannel:
         """
         self._input_poller = self._input_wake_fd = None
         with ExitStack() as sockets:
+            if self._zap_registration is not None:
+                # Registered first so LIFO teardown unregisters ZAP after sockets close.
+                sockets.callback(self._zap_registration.close)
             for target in (*self._outgoing.values(), self._socket, self._listener):
                 if target is not None:
                     sockets.callback(target.close)
@@ -348,3 +395,4 @@ class ZmqPeerControlChannel:
             self._outgoing = {}
             self._socket = None
             self._listener = None
+            self._zap_registration = None

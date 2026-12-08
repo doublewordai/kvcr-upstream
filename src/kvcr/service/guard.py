@@ -392,6 +392,7 @@ class _Guard:
         self._dead_incarnations: set[str] = set()
         # Owned by the current primary.
         self._control: ZmqPeerControlChannel | None = None
+        self._control_auth: Any = None
         self._configured: _TierConfig | None = None
         self._recovery = _RecoveryState(spec, compatibility_digest, pool_sizes_bytes)
         self._core = None
@@ -776,7 +777,12 @@ class _Guard:
             # from_shared_listener detaches its argument; give it a duplicate.
             duplicate = socket.socket(fileno=os.dup(listener.fileno()))
             try:
-                control = ZmqPeerControlChannel.from_shared_listener(duplicate)
+                if self._control_auth is None:
+                    control = ZmqPeerControlChannel.from_shared_listener(duplicate)
+                else:
+                    control = ZmqPeerControlChannel.from_shared_listener(
+                        duplicate, auth=self._control_auth
+                    )
             except BaseException:
                 duplicate.close()
                 raise
@@ -1070,6 +1076,7 @@ class _Guard:
                 pool_layouts=self._configured.pool_layouts,
                 nixl_listen_port=0,
                 startup_timeout_seconds=self._startup_timeout,
+                control_auth=self._control_auth,
             ),
             KVCRBindings(framework_control=self._control),
             KVCRBackendConfigs(
@@ -1147,6 +1154,15 @@ class _Guard:
         if self._control is not None:
             self._control.close()
             self._control = None
+
+    def configure_control_auth(self, control_auth: Any) -> None:
+        """Validate and store opt-in ZeroMQ CURVE auth for this Guard."""
+        if control_auth is not None:
+            from ..runtime.curve_auth import resolve_curve_auth
+
+            resolve_curve_auth(control_auth)
+        with self._phase_lock:
+            self._control_auth = control_auth
 
     def reclaim_pool(self) -> None:
         if self._owner is None:
