@@ -47,7 +47,13 @@ from kvcr.policy import G3FIFOPolicy
 from kvcr.runtime import progress as kvcr_progress
 from kvcr.runtime.control_channels import ZmqPeerControlChannel
 from kvcr.runtime.core import _BlockRecord, _snapshot_block_records
-from kvcr.service.guard import _POLL_SECONDS, _Command, _Guard, _Phase
+from kvcr.service.guard import (
+    _POLL_SECONDS,
+    _SNAPSHOT_MAX_POLL_BATCHES,
+    _Command,
+    _Guard,
+    _Phase,
+)
 from kvcr.service.memory import KVCRPoolSpec
 from kvcr.service.recovery_journal import _RecoveryMirror
 from kvcr.service.server import _KVCRService
@@ -777,6 +783,61 @@ def test_guard_inventory_snapshot_drains_recovery_poll_before_mirror_read() -> N
     assert polled == 1
     assert guard.inventory_snapshot(include_retained_g3=True) == []
     assert polled == 2
+
+
+def test_guard_inventory_snapshot_drains_multi_batch_and_bounds_polling() -> None:
+    """Snapshot drains multi-batch journal bursts but caps polling against floods."""
+    guard = _new_test_guard()
+    k1 = BlockKey(b"k-batch-1")
+    k2 = BlockKey(b"k-batch-2")
+    k3 = BlockKey(b"k-batch-3")
+    mirror = _RecoveryMirror(("",))
+    guard._recovery.mirror = mirror
+    guard._phase = _Phase.PRIMARY
+
+    batches = [
+        (True, {k1: _recovered_record(g2=[("", 0)])}),
+        (
+            True,
+            {k1: _recovered_record(g2=[("", 0)]), k2: _recovered_record(g2=[("", 1)])},
+        ),
+        (
+            False,
+            {
+                k1: _recovered_record(g2=[("", 0)]),
+                k2: _recovered_record(g2=[("", 1)]),
+                k3: _recovered_record(g2=[("", 2)]),
+            },
+        ),
+    ]
+    calls = 0
+
+    def multi_batch_poll() -> bool:
+        nonlocal calls
+        more, state = batches[calls]
+        calls += 1
+        mirror.adopt(state)
+        return more
+
+    guard._recovery.poll = multi_batch_poll  # type: ignore[method-assign]
+    assert guard.inventory_snapshot() == [
+        InventoryEvent((k1, k2, k3), CacheTier.LOCAL_G2, False)
+    ]
+    assert calls == 3
+
+    # Under a continuous journal flood, polling stops at _SNAPSHOT_MAX_POLL_BATCHES.
+    flood_calls = 0
+
+    def flood_poll() -> bool:
+        nonlocal flood_calls
+        flood_calls += 1
+        return True
+
+    guard._recovery.poll = flood_poll  # type: ignore[method-assign]
+    assert guard.inventory_snapshot() == [
+        InventoryEvent((k1, k2, k3), CacheTier.LOCAL_G2, False)
+    ]
+    assert flood_calls == _SNAPSHOT_MAX_POLL_BATCHES
 
 
 def test_guard_inventory_snapshot_concurrent_with_start() -> None:

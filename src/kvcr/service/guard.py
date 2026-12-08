@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 # TODO: Wake the mirror on publication rather than polling. A standby still
 # drains at roughly a fifth of the rate a primary can publish.
 _POLL_SECONDS, _POLL_BATCH = 0.001, 64
+_SNAPSHOT_MAX_POLL_BATCHES = 16
 # ENOMEM: no memory left to back the handback region.
 _RECOVERY_CAPACITY_ERRORS = (errno.ENOSPC, errno.EDQUOT, errno.ENOMEM)
 
@@ -930,7 +931,9 @@ class _Guard:
                     )
                 )
             return events
-        self._recovery.poll()
+        for _ in range(_SNAPSHOT_MAX_POLL_BATCHES):
+            if not self._recovery.poll():
+                break
         mirror = self._recovery.mirror
         if mirror is None:
             return []
