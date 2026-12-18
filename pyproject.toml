@@ -36,7 +36,7 @@ profiling = ["nvtx>=0.2.16,<0.3", "numpy>=1.26,<3"]
 
 [dependency-groups]
 dev = [
-  "pytest>=8,<9",
+  "pytest>=8,<10",
   "ruff>=0.16.3,<0.17",
 ]
 
