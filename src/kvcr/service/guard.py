@@ -575,7 +575,6 @@ class _Guard:
         self._commands.put(command)
         while True:
             try:
-                # futures.TimeoutError != the builtin before 3.11; 3.10 is the floor.
                 return command.future.result(timeout=0.1)
             except concurrent.futures.TimeoutError as error:
                 if command.future.done():
